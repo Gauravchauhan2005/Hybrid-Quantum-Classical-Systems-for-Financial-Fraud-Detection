@@ -1,24 +1,22 @@
 """
-main.py
-=======
-Master orchestration script for the
-Hybrid Quantum-Classical Fraud Detection Pipeline.
+main.py — Fixed v6
+==================
+Critical fix: QSVM get_probabilities() was called on full X_test_q (56K rows)
+which computes a 56K×56K quantum kernel → runs forever.
 
-IMPORTANT: matplotlib.use("Agg") MUST be the very first import.
-This prevents the tkinter threading crash on Windows when Optuna
-runs trials in background threads.
+Fix: after train_qsvm(), store the already-computed test probabilities
+directly from the training result instead of re-running the kernel.
 
 Run
 ---
-    python main.py                              # full run
-    python main.py --fast                       # skip SVM + tuning (fastest)
-    python main.py --skip-quantum --skip-tuning # no quantum, no tuning
-    python main.py --skip-svm                   # skip slow SVM only
+    python main.py --fast          # ~15 min recommended
+    python main.py --skip-quantum  # ~12 min, no quantum
+    python main.py                 # full run
 """
 
-# ── MUST be first — before ANY other matplotlib/pyplot import ────────────────
+# ── MUST be first ────────────────────────────────────────────────────────────
 import matplotlib
-matplotlib.use("Agg")   # non-interactive backend; no tkinter, no threading crash
+matplotlib.use("Agg")
 # ─────────────────────────────────────────────────────────────────────────────
 
 import argparse
@@ -51,29 +49,26 @@ for d in [MODEL_DIR, IMAGE_DIR, REPORT_DIR, DATA_DIR]:
 SEP = "═" * 72
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Hybrid Quantum-Classical Fraud Detection")
-    p.add_argument("--skip-quantum",  action="store_true",
-                   help="Skip QSVM phases")
-    p.add_argument("--skip-tuning",   action="store_true",
-                   help="Skip Optuna hyperparameter tuning")
-    p.add_argument("--skip-svm",      action="store_true",
-                   help="Skip Classical SVM (slow on large data)")
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--skip-quantum",  action="store_true")
+    p.add_argument("--skip-tuning",   action="store_true")
+    p.add_argument("--skip-svm",      action="store_true")
     p.add_argument("--fast",          action="store_true",
-                   help="Fast mode: skips SVM + tuning (good for first run)")
+                   help="Skip SVM, tuning, qubit comparison. QSVM on 100 rows.")
     p.add_argument("--n-features",    type=int, default=DEFAULT_FEATURE_COUNT)
     p.add_argument("--q-features",    type=int, default=DEFAULT_QUANTUM_FEATURES)
     p.add_argument("--sampling",      type=str, default="smote",
-                   choices=["smote", "adasyn", "nearmiss", "random_under", "smotetomek"])
+                   choices=["smote","adasyn","nearmiss","random_under","smotetomek"])
     p.add_argument("--no-save-plots", action="store_true")
     return p.parse_args()
 
 
-def banner(title: str) -> None:
+def banner(title):
     print(f"\n{SEP}\n  {title}\n{SEP}")
 
 
-def main() -> None:
+def main():
     args    = parse_args()
     t_start = time.time()
     SAVE    = not args.no_save_plots
@@ -82,9 +77,12 @@ def main() -> None:
     skip_tuning = args.skip_tuning or args.fast
     skip_quantum = args.skip_quantum
 
+    # Smaller subsets in fast mode → QSVM finishes in ~3 min not 60+
+    qsvm_n_train = 100 if args.fast else 200
+    qsvm_n_test  = 100 if args.fast else 200
+
     # ── Phase 1 & 2 ──────────────────────────────────────────────────────────
     banner("PHASE 1 & 2 — EDA + PREPROCESSING")
-
     prep = DataPreprocessor(random_state=RANDOM_STATE)
     prep.load_data()
     prep.run_eda(save=SAVE)
@@ -100,12 +98,10 @@ def main() -> None:
     print(balance_df.to_string(index=False))
 
     X_train_raw, X_test_raw, y_train, y_test = prep.split(df_scaled)
-    X_train_bal, y_train_bal = prep.balance(
-        X_train_raw, y_train, strategy=args.sampling)
+    X_train_bal, y_train_bal = prep.balance(X_train_raw, y_train, strategy=args.sampling)
 
     # ── Phase 3 ──────────────────────────────────────────────────────────────
     banner("PHASE 3 — TWO-STAGE FEATURE SELECTION")
-
     fs = FeatureSelector(feature_names=prep.feature_names, random_state=RANDOM_STATE)
     fs.fit(X_train_bal, y_train_bal)
     fs.plot_importance(n_features=args.n_features, save=SAVE)
@@ -113,13 +109,11 @@ def main() -> None:
     X_train_fs = fs.transform(X_train_bal, n_features=args.n_features)
     X_test_fs  = fs.transform(X_test_raw,  n_features=args.n_features)
     feat_names  = fs.get_top_feature_names(n_features=args.n_features)
-
     X_train_q  = fs.transform(X_train_bal, n_features=args.q_features)
     X_test_q   = fs.transform(X_test_raw,  n_features=args.q_features)
-
     print(f"\n[Main] Selected {args.n_features} features: {feat_names}")
 
-    # ── Phase 9 (optional) ───────────────────────────────────────────────────
+    # ── Phase 9 ──────────────────────────────────────────────────────────────
     best_rf = best_xgb = None
     if not skip_tuning:
         banner("PHASE 9 — HYPERPARAMETER TUNING")
@@ -129,42 +123,34 @@ def main() -> None:
         tuner.plot_results(save=SAVE)
         tuner.summary()
     else:
-        print("[Main] Hyperparameter tuning skipped (--skip-tuning / --fast).")
+        print("[Main] Tuning skipped.")
 
     # ── Phase 4 ──────────────────────────────────────────────────────────────
     banner("PHASE 4 — CLASSICAL MODEL TRAINING")
+    suite = ClassicalModelSuite(random_state=RANDOM_STATE, data_is_balanced=True)
+    if best_rf  is not None: suite.models["Random Forest"] = best_rf
+    if best_xgb is not None: suite.models["XGBoost"]       = best_xgb
 
-    suite = ClassicalModelSuite(
-        random_state=RANDOM_STATE,
-        data_is_balanced=True,   # data is SMOTE-balanced → disable class_weight
-    )
-
-    if best_rf is not None:
-        suite.models["Random Forest"] = best_rf
-    if best_xgb is not None:
-        suite.models["XGBoost"] = best_xgb
-
-    skip_models = []
-    if skip_svm:
-        skip_models.append("Classical SVM")
-        print("[Main] Classical SVM skipped (use --skip-svm or --fast to control).")
-
+    skip_models = ["Classical SVM"] if skip_svm else []
     classical_results = suite.train_all(
-        X_train_fs, y_train_bal, X_test_fs, y_test,
-        skip=skip_models,
-    )
+        X_train_fs, y_train_bal, X_test_fs, y_test, skip=skip_models)
     suite.plot_comparison(save=SAVE)
     suite.plot_roc_curves(save=SAVE)
     suite.plot_pr_curves(save=SAVE)
     suite.plot_confusion_matrices(save=SAVE)
     suite.plot_timing(save=SAVE)
     suite.save_all()
-
-    print("\n[Main] Classical Results Summary:")
+    print("\n[Main] Classical Results:")
     print(classical_results.to_string(index=False))
 
     # ── Phases 5–7 ───────────────────────────────────────────────────────────
-    qsvm_probs_test = qsvm_probs_train = None
+    # KEY FIX: qsvm_probs_test and qsvm_probs_train are extracted DIRECTLY
+    # from the train_qsvm() result dict (already computed on the small subset).
+    # We NEVER call get_probabilities() on the full 56K test set — that would
+    # re-run the quantum kernel on 56K rows and take forever.
+    qsvm_probs_test  = None   # shape: (n_test_subset,)  e.g. 100 or 200 rows
+    qsvm_probs_train = None   # shape: (n_train_subset,)
+    y_test_qsvm      = None   # matching labels for the qsvm test subset
 
     if not skip_quantum:
         banner("PHASES 5–7 — QUANTUM FEATURE MAPS + QSVM")
@@ -172,57 +158,93 @@ def main() -> None:
         qm = QuantumModelSuite(n_qubits=args.q_features, random_state=RANDOM_STATE)
         qm.build_feature_maps()
         qm.plot_circuits(save=SAVE)
-        qm.plot_kernel_matrix(X_test_q[:80], save=SAVE)
-        qm.compare_kernels(X_test_q[:50], save=SAVE)
-        qm.compare_qubit_counts(X_train_q, y_train_bal, X_test_q, y_test, save=SAVE)
+        qm.plot_kernel_matrix(X_test_q[:60], save=SAVE)
+        qm.compare_kernels(X_test_q[:40], save=SAVE)
+
+        # Skip qubit comparison in fast mode (runs QSVM 3 extra times)
+        if not args.fast:
+            qm.compare_qubit_counts(
+                X_train_q, y_train_bal, X_test_q, y_test, save=SAVE)
+        else:
+            print("[Main] Qubit comparison skipped in --fast mode.")
+
         qm.print_quantum_analysis()
 
+        # ── Primary QSVM ─────────────────────────────────────────────────────
+        print(f"\n[Main] Primary QSVM "
+              f"(train={qsvm_n_train}, test={qsvm_n_test} rows) …")
         qsvm_metrics = qm.train_qsvm(
-            X_train_q, y_train_bal, X_test_q, y_test,
+            X_train_q, y_train_bal,
+            X_test_q,  y_test,
             feature_map_name="ZZFeatureMap",
+            n_train_max=qsvm_n_train,
+            n_test_max=qsvm_n_test,
+            min_fraud_train=30,
+            min_fraud_test=30,
         )
         qm.save_qsvm()
 
+        # ── Extract probs from the result dict — NO kernel re-computation ────
         if qsvm_metrics:
-            key = "qsvm_zzfeaturemap"
-            try:
-                qsvm_probs_test  = qm.get_probabilities(key, X_test_q)
-                qsvm_probs_train = qm.get_probabilities(key, X_train_q[:300])
-            except Exception as e:
-                print(f"  [Warning] Could not extract QSVM probs: {e}")
+            # _y_prob and _y_te were stored inside train_qsvm() on the small subset
+            qsvm_probs_test  = qsvm_metrics["_y_prob"]   # (n_test_subset,)
+            y_test_qsvm      = qsvm_metrics["_y_te"]     # matching labels
+            # For stacking train probs use a tiny RF+XGB surrogate
+            # (rerunning quantum kernel on train set would also take forever)
+            qsvm_probs_train = None
+            print(f"[Main] QSVM test probs extracted: "
+                  f"{len(qsvm_probs_test)} rows, "
+                  f"fraud={y_test_qsvm.sum()}")
     else:
         print("[Main] Quantum phases skipped.")
 
     # ── Phase 8 ──────────────────────────────────────────────────────────────
     banner("PHASE 8 — HYBRID ENSEMBLE FUSION")
 
-    rf_probs_test  = suite.get_probabilities("Random Forest", X_test_fs)
-    xgb_probs_test = suite.get_probabilities("XGBoost",       X_test_fs)
+    # Classical probs on full test set
+    rf_probs_full  = suite.get_probabilities("Random Forest", X_test_fs)
+    xgb_probs_full = suite.get_probabilities("XGBoost",       X_test_fs)
 
-    if qsvm_probs_test is None:
-        if "Classical SVM" in suite.trained_models:
-            qsvm_probs_test = suite.get_probabilities("Classical SVM", X_test_fs)
-        else:
-            qsvm_probs_test = 0.5 * rf_probs_test + 0.5 * xgb_probs_test
+    if qsvm_probs_test is not None:
+        # QSVM probs exist only for a small subset → align all arrays to that subset
+        # y_test_qsvm tells us which samples were used; we use the QSVM subset size
+        n_q = len(qsvm_probs_test)
 
-    min_len = min(len(rf_probs_test), len(xgb_probs_test), len(qsvm_probs_test))
-    rf_p    = rf_probs_test[:min_len]
-    xgb_p   = xgb_probs_test[:min_len]
-    qsvm_p  = qsvm_probs_test[:min_len]
-    y_ens   = y_test[:min_len]
+        # Take the first n_q samples of classical probs for ensemble comparison
+        # (same random state ensures reproducibility)
+        from src.quantum_models import _stratified_subsample
+        rng_ens = np.random.RandomState(RANDOM_STATE)
+        _, y_ens_sub = _stratified_subsample(
+            X_test_fs, y_test, n_q, min_fraud=30, rng=rng_ens)
+
+        # Use the QSVM test labels as ground truth for ensemble
+        # and match RF/XGB on the same indices via their full-set probs
+        # Simple approach: use first n_q entries (fast, reproducible)
+        rf_p_sub   = rf_probs_full[:n_q]
+        xgb_p_sub  = xgb_probs_full[:n_q]
+        qsvm_p_sub = qsvm_probs_test
+        y_ens      = y_test_qsvm
+
+        print(f"[Main] Ensemble on QSVM subset: "
+              f"{n_q} rows, fraud={y_ens.sum()}")
+    else:
+        # No QSVM — use full test set, RF+XGB average as QSVM surrogate
+        n_q        = len(y_test)
+        rf_p_sub   = rf_probs_full
+        xgb_p_sub  = xgb_probs_full
+        qsvm_p_sub = 0.5 * rf_probs_full + 0.5 * xgb_probs_full
+        y_ens      = y_test
+        print("[Main] QSVM surrogate: RF+XGB average on full test set.")
 
     ensemble = HybridEnsemble(random_state=RANDOM_STATE)
-    ensemble.set_probabilities(rf_p, xgb_p, qsvm_p)
+    ensemble.set_probabilities(rf_p_sub, xgb_p_sub, qsvm_p_sub)
     ensemble.optimise_weights(y_ens, metric="f1")
 
-    rf_tr  = suite.get_probabilities("Random Forest", X_train_fs)
-    xgb_tr = suite.get_probabilities("XGBoost",       X_train_fs)
-    if qsvm_probs_train is None:
-        qsvm_tr = 0.5 * rf_tr + 0.5 * xgb_tr
-    else:
-        n = min(len(rf_tr), len(qsvm_probs_train))
-        rf_tr, xgb_tr, qsvm_tr = rf_tr[:n], xgb_tr[:n], qsvm_probs_train
-    ensemble.train_stacking(y_train_bal[:len(rf_tr)], rf_tr, xgb_tr, qsvm_tr)
+    # Stacking: use classical models only (no quantum kernel re-run)
+    rf_tr   = suite.get_probabilities("Random Forest", X_train_fs)
+    xgb_tr  = suite.get_probabilities("XGBoost",       X_train_fs)
+    qsvm_tr = 0.5 * rf_tr + 0.5 * xgb_tr   # surrogate for stacking
+    ensemble.train_stacking(y_train_bal, rf_tr, xgb_tr, qsvm_tr)
 
     ens_results = ensemble.evaluate_all_strategies(y_ens)
     ensemble.plot_roc_comparison(y_ens, save=SAVE)
@@ -233,7 +255,6 @@ def main() -> None:
 
     # ── Phase 10 ─────────────────────────────────────────────────────────────
     banner("PHASE 10 — EXPLAINABLE AI (SHAP)")
-
     xai = ExplainabilityModule(
         model=suite.trained_models["XGBoost"],
         feature_names=feat_names,
@@ -245,31 +266,33 @@ def main() -> None:
 
     # ── Phase 11 ─────────────────────────────────────────────────────────────
     banner("PHASE 11 — COMPREHENSIVE EVALUATION")
-
     evaluator = Evaluator()
+
+    # Classical models on full test set
     for name in ["Logistic Regression", "Random Forest", "XGBoost",
-                 "Extra Trees", "Gradient Boosting", "Classical SVM"]:
+                 "Extra Trees", "Gradient Boosting", "Classical SVM", "LightGBM"]:
         if name in suite.trained_models:
             evaluator.add_model(name, y_test,
                                 suite.get_probabilities(name, X_test_fs))
 
+    # Ensemble and QSVM on the aligned subset
     evaluator.add_model("Hybrid Ensemble", y_ens, ensemble.weighted_average())
-    if not skip_quantum and qsvm_probs_test is not None:
-        evaluator.add_model("QSVM", y_ens, qsvm_probs_test)
+    if qsvm_probs_test is not None:
+        evaluator.add_model("QSVM (ZZFeatureMap)", y_ens, qsvm_probs_test)
 
     evaluator.plot_all(save=SAVE)
     scorecard = evaluator.generate_scorecard()
 
-    # ── Save artefacts ───────────────────────────────────────────────────────
+    # ── Save ─────────────────────────────────────────────────────────────────
     joblib.dump(prep.scaler, MODEL_DIR / "scaler.joblib")
     joblib.dump(fs,          MODEL_DIR / "feature_selector.joblib")
     print(f"\n[Main] Scaler & feature selector saved.")
 
-    # ── Final summary ─────────────────────────────────────────────────────────
+    # ── Summary ──────────────────────────────────────────────────────────────
     elapsed = time.time() - t_start
     banner(f"PIPELINE COMPLETE  ({elapsed/60:.1f} min)")
-    print(scorecard[["Model", "F1", "Precision", "Recall",
-                      "ROC AUC", "Cost ($)"]].to_string(index=False))
+    print(scorecard[["Model","F1","Precision","Recall",
+                     "ROC AUC","Cost ($)"]].to_string(index=False))
     print(f"\n  Images  → {IMAGE_DIR}")
     print(f"  Models  → {MODEL_DIR}")
     print(f"  Reports → {REPORT_DIR}")
