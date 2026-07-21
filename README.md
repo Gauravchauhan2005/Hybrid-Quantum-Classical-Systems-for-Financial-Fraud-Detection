@@ -109,7 +109,7 @@ Credit Card Dataset (284K transactions)
 ### 1. Clone & Install
 
 ```bash
-git clone https://github.com/yourusername/Hybrid-Fraud-Detection.git
+git clone https://github.com/yourusername/Hybrid-Fraud-Detection.git](https://github.com/Gauravchauhan2005/Hybrid-Quantum-Classical-Systems-for-Financial-Fraud-Detection.git
 cd Hybrid-Fraud-Detection
 pip install -r requirements.txt
 ```
