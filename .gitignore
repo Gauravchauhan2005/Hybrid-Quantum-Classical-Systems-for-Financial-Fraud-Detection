@@ -1,5 +1,7 @@
 data/creditcard.csv 
-data/creditcard.csv 
+data/creditcard.csv
 __pycache__/
 *.pyc
 *.joblib
+.streamlit/secrets.toml
+.env
